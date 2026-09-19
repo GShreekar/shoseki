@@ -63,6 +63,14 @@ def _english_likeness(text: Optional[str]) -> int:
     return len(_EN_STOPWORD_RE.findall(text)) if text else -1
 
 
+# cache sentinel: the fast tier (cache + known titles + batched Wikipedia
+# lookup) tried this title and found nothing. Distinct from a real title
+# string and from a plain None (which isn't otherwise stored), so a later
+# call with the slower fallback chain still retries it instead of treating
+# the fast miss as a permanent answer.
+_FAST_MISS = "\x00FAST_MISS\x00"
+
+
 class TitleResolver:
     """Resolves Japanese manga series titles to official English titles by
     following interlanguage links from Japanese Wikipedia to English Wikipedia.
@@ -94,29 +102,43 @@ class TitleResolver:
     def resolve(self, series_ja: str) -> Optional[str]:
         if series_ja in KNOWN_TITLES:
             return self._clean_title(KNOWN_TITLES[series_ja])
-        if self.cache.get(series_ja):
-            return self._clean_title(self.cache[series_ja])
+        cached = self.cache.get(series_ja)
+        if cached and cached != _FAST_MISS:
+            return self._clean_title(cached)
         results = self._batch_resolve([series_ja])
         val = results.get(series_ja)
         return self._clean_title(val) if val else None
 
-    def resolve_entries(self, entries: list[RankingEntry]) -> None:
-        """Resolves English titles for a list of entries in batch."""
+    def resolve_entries(self, entries: list[RankingEntry], slow_fallback: bool = True) -> None:
+        """Resolves English titles for a list of entries in batch.
+
+        slow_fallback controls whether unresolved titles (no Wikipedia
+        interlanguage link) go through the much slower per-title chain
+        (MangaDex, AniList, search, machine translation). For a handful of
+        entries that's fine; for a full 500-entry scan (e.g. --search) it
+        can take minutes, so callers doing bulk resolution should pass
+        False and accept that some entries will be left without an English
+        title rather than block for a long time.
+        """
         needed: list[str] = []
         author_map = {e.series_ja: e.author for e in entries if e.author}
 
         for e in entries:
             if e.series_ja in KNOWN_TITLES:
                 e.title_en = self._clean_title(KNOWN_TITLES[e.series_ja])
-            elif self.cache.get(e.series_ja):
-                e.title_en = self._clean_title(self.cache[e.series_ja])
+                continue
+            cached = self.cache.get(e.series_ja)
+            if cached and cached != _FAST_MISS:
+                e.title_en = self._clean_title(cached)
+            elif cached == _FAST_MISS and not slow_fallback:
+                pass  # fast tier already tried this and found nothing - don't repeat it
             elif e.series_ja not in needed:
                 needed.append(e.series_ja)
 
         if not needed:
             return
 
-        batch_results = self._batch_resolve(needed, author_map=author_map)
+        batch_results = self._batch_resolve(needed, author_map=author_map, slow_fallback=slow_fallback)
         for e in entries:
             if e.title_en:
                 e.title_en = self._clean_title(e.title_en)
@@ -125,8 +147,10 @@ class TitleResolver:
                 e.title_en = self._clean_title(KNOWN_TITLES[e.series_ja])
             elif e.series_ja in batch_results and batch_results[e.series_ja]:
                 e.title_en = self._clean_title(batch_results[e.series_ja])
-            elif self.cache.get(e.series_ja):
-                e.title_en = self._clean_title(self.cache[e.series_ja])
+            else:
+                cached = self.cache.get(e.series_ja)
+                if cached and cached != _FAST_MISS:
+                    e.title_en = self._clean_title(cached)
 
     def _generate_variants(self, title: str) -> list[str]:
         variants: list[str] = [title]
@@ -144,6 +168,8 @@ class TitleResolver:
         _add(unicodedata.normalize("NFKC", no_bracket))
 
         no_sub = re.sub(r"〜.*?〜", "", title)
+        # strip dash-wrapped reading annotations too, e.g. "工房主－アトリエマイスター－"
+        no_sub = re.sub(r"－.*?－", "", no_sub)
         no_sub = re.sub(r"[@＠].*$", "", no_sub).strip()
         _add(no_sub)
         _add(unicodedata.normalize("NFKC", no_sub))
@@ -232,7 +258,10 @@ class TitleResolver:
         return f"{parent_en}: {tail_en}"
 
     def _batch_resolve(
-        self, titles: list[str], author_map: Optional[dict[str, str]] = None
+        self,
+        titles: list[str],
+        author_map: Optional[dict[str, str]] = None,
+        slow_fallback: bool = True,
     ) -> dict[str, Optional[str]]:
         title_to_cands: dict[str, list[str]] = {}
         all_cands: list[str] = []
@@ -316,6 +345,14 @@ class TitleResolver:
                 self.cache[t] = found_en
             elif not network_failed:
                 unresolved.append(t)
+
+        if not slow_fallback:
+            # remember these missed the fast tier so a future fast-only call
+            # (e.g. another --search on the same ranking) can skip straight
+            # past them instead of re-running the Wikipedia batch lookup
+            for t in unresolved:
+                self.cache[t] = _FAST_MISS
+            return resolved
 
         # For remaining unresolved titles, try dedicated manga databases (MangaDex / AniList),
         # then subtitle composition, then search fallback, then free machine translation.
@@ -442,6 +479,12 @@ class TitleResolver:
 
     def _resolve_external(self, series_ja: str) -> Optional[str]:
         """Fall back to querying MangaDex and AniList APIs for titles not documented on English Wikipedia."""
+        # strip dash-wrapped reading annotations, e.g. "工房主－アトリエマイスター－" -
+        # these are the blog's own pronunciation glosses, not part of the
+        # searchable title, and neither MangaDex nor AniList carry them.
+        # Must happen before NFKC normalization, which would otherwise
+        # collapse the full-width "－" this regex looks for into a plain "-"
+        series_ja = re.sub(r"－.*?－", "", series_ja).strip()
         norm = unicodedata.normalize("NFKC", series_ja).strip()
         norm_nospace = norm.replace(" ", "").replace("　", "").replace("・", "")
         clean = re.sub(r"[★☆◆◇■□▲△▼▽〜～@＠·・!！【】（）\(\)]", " ", norm)

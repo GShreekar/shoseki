@@ -16,6 +16,7 @@ class RankingEntry:
     title_en: Optional[str] = None
     estimated_sales: Optional[int] = None
     is_extrapolated: bool = False
+    match_score: Optional[int] = None
 
     def to_dict(self) -> dict:
         return asdict(self)

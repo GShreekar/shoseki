@@ -15,20 +15,33 @@ pip install -r requirements.txt
 
 ## Usage
 
+Run `shoseki` with no arguments for an interactive wizard - it walks you
+through period, action (browse / search / list), and output options with
+arrow-key menus, then runs the equivalent command:
+
+```bash
+shoseki
+```
+
+For scripting or exports, the flags work directly without the wizard:
+
 ```bash
 shoseki --period weekly --top 10
 shoseki --period yearly --top 20 --format json -o yearly.json
 shoseki --period monthly --list --count 12
 shoseki --period daily --entry-id 5827 --top 5
+shoseki --period yearly --search "my hero"        # fuzzy title search, see below
 python -m shoseki --period half-yearly --top 10   # also works without installing
 ```
 
 Options:
 
 - `--period {daily,weekly,monthly,half-yearly,yearly}` (required)
-- `--top N` — number of entries to show (default 10)
+- `--top N` — number of entries to show (default 10); with `--search`, caps the number of results
 - `--entry-id ID` — fetch a specific post instead of the latest one for the period
 - `--list --count N` — list N recent post ids/titles for the period, to pick an `--entry-id`
+- `--search QUERY`, `-s` — fuzzy-search all 500 entries by title instead of taking the top N by rank
+- `--min-score N` — minimum fuzzy match score 0-100 for `--search` results (default 60)
 - `--format {table,json,csv}` — output format (default table)
 - `--output FILE` — write to a file instead of stdout
 - `--detailed`, `-d` — show detailed columns (Author, Publisher, Released) in table output
@@ -53,6 +66,20 @@ Options:
   are automatically parsed and translated to natural English (e.g.
   `Sep 7–13, 2026 Manga Ranking: Top 500 Comic Sales [Onna no Sono no Hoshi Vol. 5]`) at $0.00 cost
   without third-party translation APIs.
+- **Search**: `--search` scores every one of a post's 500 entries against
+  the query with [RapidFuzz](https://github.com/rapidfuzz/RapidFuzz)
+  (`fuzz.WRatio`), matching on English title, cleaned series name, and raw
+  Japanese title - so `--search "my hero"` finds "My Hero Academia" even
+  though the query is only a fragment and in a different script than the
+  source data. Because a fuzzy search can match anything in the ranking,
+  not just the top N, it must resolve English titles for the whole post
+  first rather than only the entries that would otherwise be shown. To
+  keep that fast, the first pass only uses the cache, curated titles, and
+  the batched Wikipedia lookup - skipping the much slower per-title
+  MangaDex/AniList/translation fallback chain for the full scan and running
+  it only on the handful of entries actually returned as results. A cold
+  run over an unfetched post's 500 entries takes well under a minute; the
+  same post is cached afterwards, so repeat searches on it are near-instant.
 - **Sale estimates**: the source never publishes exact sales figures. Each
   weekly/monthly/half-yearly/yearly post instead ends with its own rough
   guide, e.g. `30位10350/50位7200/100位3950/200位1950/300位1400/400位1050/500位850`
@@ -71,6 +98,8 @@ shoseki/
   parser.py    # HTML -> RankingPost/RankingEntry
   sales.py     # checkpoint interpolation + optional Zipf extrapolation
   titles.py    # Multi-tier English title resolver + post title translator + cache
+  search.py    # fuzzy title search over a post's entries
+  wizard.py    # interactive prompt flow, builds the same args the flags would
   cli.py       # argparse CLI, output rendering
 ```
 

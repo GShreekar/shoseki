@@ -7,14 +7,16 @@ import sys
 import requests
 
 from . import parser as post_parser
-from . import scraper, titles
+from . import scraper, titles, wizard
 from .models import RankingEntry, RankingPost
 from .sales import SalesEstimator
+from .search import search_entries
 
 PERIODS = ["daily", "weekly", "monthly", "half-yearly", "yearly"]
 CSV_FIELDS = [
     "rank", "title_en", "title_ja", "volume", "edition", "author",
     "publisher", "release_date", "isbn", "estimated_sales", "is_extrapolated",
+    "match_score",
 ]
 
 
@@ -28,6 +30,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "  shoseki --period yearly --top 20 --format json -o yearly.json\n"
             "  shoseki --period monthly --list --count 12\n"
             "  shoseki --period daily --entry-id 5827 --top 5\n"
+            "  shoseki --period weekly --search \"my hero\"\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -36,6 +39,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--entry-id", type=int, help="fetch a specific post by its blog entry id, instead of the latest")
     parser.add_argument("--list", action="store_true", help="list recent posts for the period instead of showing a ranking")
     parser.add_argument("--count", type=int, default=10, help="how many posts to list with --list (default 10)")
+    parser.add_argument("--search", "-s", help="fuzzy-search all 500 entries by title (English or Japanese) instead of taking the top N by rank; --top then caps the number of results shown")
+    parser.add_argument("--min-score", type=int, default=60, help="minimum fuzzy match score 0-100 to include in --search results (default 60)")
     parser.add_argument("--no-english", action="store_true", help="skip English title lookups (faster)")
     parser.add_argument("--extrapolate", "-e", action="store_true", help="extrapolate sales for ranks above first checkpoint (e.g. ranks 1–29)")
     parser.add_argument("--detailed", "-d", action="store_true", help="show detailed columns (Author, Publisher, Released) in table output")
@@ -45,7 +50,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
-    args = build_arg_parser().parse_args(argv)
+    raw_argv = sys.argv[1:] if argv is None else argv
+    if not raw_argv:
+        # bare `shoseki` with no flags at all - walk the user through an
+        # interactive wizard instead of failing on the required --period
+        wizard_argv = wizard.run()
+        if wizard_argv is None:
+            print("Cancelled.")
+            return
+        raw_argv = wizard_argv
+
+    args = build_arg_parser().parse_args(raw_argv)
     if args.list:
         _cmd_list(args)
     else:
@@ -76,20 +91,58 @@ def _cmd_rank(args: argparse.Namespace) -> None:
     estimator = SalesEstimator(post.checkpoints)
     resolver = None if args.no_english else titles.TitleResolver()
 
-    extrapolate = args.extrapolate
-    entries = post.entries[: args.top]
-    for entry in entries:
-        entry.estimated_sales, entry.is_extrapolated = estimator.estimate_with_meta(
-            entry.rank, extrapolate=extrapolate
-        )
+    if args.search:
+        entries = _search_rank(args, post, estimator, resolver)
+    else:
+        entries = post.entries[: args.top]
+        for entry in entries:
+            entry.estimated_sales, entry.is_extrapolated = estimator.estimate_with_meta(
+                entry.rank, extrapolate=args.extrapolate
+            )
+        if resolver:
+            resolver.resolve_entries(entries)
 
     if resolver:
-        resolver.resolve_entries(entries)
         resolver.save()
 
     post.label_en = titles.translate_post_title(post.label, resolver)
 
     _render(args, post, entries)
+
+
+def _search_rank(
+    args: argparse.Namespace, post: RankingPost, estimator: SalesEstimator, resolver: titles.TitleResolver | None
+) -> list[RankingEntry]:
+    # a search can match anything in the ranking, so every entry needs its
+    # sales estimate and (unless skipped) its English title before scoring
+    for entry in post.entries:
+        entry.estimated_sales, entry.is_extrapolated = estimator.estimate_with_meta(
+            entry.rank, extrapolate=args.extrapolate
+        )
+
+    if resolver:
+        # a full 500-entry resolve with the slow per-title fallback chain
+        # (MangaDex/AniList/translation) can take minutes, so the initial
+        # scan only uses the fast tier (cache + known titles + a batched
+        # Wikipedia lookup) - entries without a Wikipedia article are left
+        # without an English title and can only be found by a Japanese query
+        print(f"Resolving English titles for all {len(post.entries)} entries to search...", file=sys.stderr)
+        resolver.resolve_entries(post.entries, slow_fallback=False)
+
+    matches = search_entries(post.entries, args.search, min_score=args.min_score)
+    if not matches:
+        print(f"No matches for '{args.search}' (try --min-score lower than {args.min_score})", file=sys.stderr)
+        sys.exit(1)
+    results = matches[: args.top]
+
+    if resolver:
+        # polish only the handful of results actually shown with the full,
+        # slower resolution chain in case the fast pass missed their title
+        still_unresolved = [e for e in results if not e.title_en]
+        if still_unresolved:
+            resolver.resolve_entries(still_unresolved, slow_fallback=True)
+
+    return results
 
 
 def _latest_entry_id(period: str) -> int:
@@ -106,7 +159,7 @@ def _render(args: argparse.Namespace, post: RankingPost, entries: list[RankingEn
     elif args.format == "csv":
         _render_csv(args, entries)
     else:
-        _render_table(post, entries, detailed=args.detailed)
+        _render_table(post, entries, detailed=args.detailed, show_score=bool(args.search))
 
 
 def _render_json(args: argparse.Namespace, post: RankingPost, entries: list[RankingEntry]) -> None:
@@ -130,7 +183,9 @@ def _render_csv(args: argparse.Namespace, entries: list[RankingEntry]) -> None:
     _write_output(args, buf.getvalue())
 
 
-def _render_table(post: RankingPost, entries: list[RankingEntry], detailed: bool = False) -> None:
+def _render_table(
+    post: RankingPost, entries: list[RankingEntry], detailed: bool = False, show_score: bool = False
+) -> None:
     from rich.console import Console
     from rich.table import Table
 
@@ -139,10 +194,13 @@ def _render_table(post: RankingPost, entries: list[RankingEntry], detailed: bool
     console.print(f"[bold]{title_text}[/bold]")
     console.print(post.url, style="dim")
 
+    # the source never publishes a sales guide for daily posts, so every
+    # estimate would just be a dash - drop the column entirely instead
+    show_sales = bool(post.checkpoints)
+
     table = Table(show_lines=False)
     table.add_column("#", justify="right", no_wrap=True)
-    table.add_column("Title (EN)", style="cyan")
-    table.add_column("Title (JA)", style="bold")
+    table.add_column("Title", style="cyan")
     table.add_column("Vol", justify="right", no_wrap=True)
 
     if detailed:
@@ -150,35 +208,43 @@ def _render_table(post: RankingPost, entries: list[RankingEntry], detailed: bool
         table.add_column("Publisher")
         table.add_column("Released", justify="center", no_wrap=True)
 
-    table.add_column("Est. sales", justify="right", no_wrap=True)
+    if show_sales:
+        table.add_column("Est. sales", justify="right", no_wrap=True)
+    if show_score:
+        table.add_column("Match", justify="right", no_wrap=True)
 
     for e in entries:
-        if e.estimated_sales is not None:
-            sales_str = f"~{e.estimated_sales:,}*" if e.is_extrapolated else f"{e.estimated_sales:,}"
-        else:
-            sales_str = "—"
-
-        title_ja_display = f"{e.series_ja} [{e.edition}]" if e.edition else e.series_ja
+        # fall back to the Japanese title if no English title was found,
+        # since there's no separate Japanese column to show it in otherwise
+        title_display = e.title_en or e.series_ja
+        if e.edition:
+            title_display = f"{title_display} [{e.edition}]"
 
         if detailed:
             row_data = (
                 str(e.rank),
-                e.title_en or "—",
-                title_ja_display,
+                title_display,
                 e.volume or "—",
                 e.author,
                 e.publisher,
                 e.release_date,
-                sales_str,
             )
         else:
             row_data = (
                 str(e.rank),
-                e.title_en or "—",
-                title_ja_display,
+                title_display,
                 e.volume or "—",
-                sales_str,
             )
+
+        if show_sales:
+            if e.estimated_sales is not None:
+                sales_str = f"~{e.estimated_sales:,}*" if e.is_extrapolated else f"{e.estimated_sales:,}"
+            else:
+                sales_str = "—"
+            row_data += (sales_str,)
+
+        if show_score:
+            row_data += (f"{e.match_score}%" if e.match_score is not None else "—",)
 
         table.add_row(*row_data)
 

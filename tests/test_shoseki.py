@@ -1,8 +1,10 @@
 import unittest
+from unittest.mock import patch
 
 from shoseki.models import RankingEntry
 from shoseki.parser import _parse_guide, _split_volume_and_edition
 from shoseki.sales import SalesEstimator
+from shoseki.search import search_entries
 from shoseki.titles import TitleResolver
 
 
@@ -140,6 +142,166 @@ class TestTitleVariants(unittest.TestCase):
             translated,
             "Sep 7–13, 2026 Manga Ranking: Top 500 Comic Sales [Onna no Sono no Hoshi Vol. 5]",
         )
+
+
+def _entry(rank, title_en=None, series_ja="", title_ja=""):
+    return RankingEntry(
+        rank=rank, isbn="0", title_ja=title_ja or series_ja, series_ja=series_ja,
+        volume=None, publisher="", author="", release_date="", title_en=title_en,
+    )
+
+
+class TestSearch(unittest.TestCase):
+    def setUp(self):
+        self.entries = [
+            _entry(1, title_en="My Hero Academia", series_ja="僕のヒーローアカデミア"),
+            _entry(2, title_en="One Piece", series_ja="ワンピース"),
+            _entry(3, title_en="Kagurabachi", series_ja="カグラバチ"),
+            _entry(4, title_en=None, series_ja="女の園の星"),
+        ]
+
+    def test_english_fuzzy_query_matches_full_title(self):
+        results = search_entries(self.entries, "my hero")
+        self.assertEqual(results[0].title_en, "My Hero Academia")
+        self.assertEqual(results[0].match_score, 90)
+
+    def test_exact_match_scores_100(self):
+        results = search_entries(self.entries, "Kagurabachi")
+        self.assertEqual(results[0].title_en, "Kagurabachi")
+        self.assertEqual(results[0].match_score, 100)
+
+    def test_japanese_query_matches_when_english_missing(self):
+        results = search_entries(self.entries, "女の園の星")
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].rank, 4)
+
+    def test_unrelated_query_returns_nothing(self):
+        results = search_entries(self.entries, "completely unrelated gibberish")
+        self.assertEqual(results, [])
+
+    def test_results_sorted_by_score_then_rank(self):
+        entries = [
+            _entry(5, title_en="One Piece Blue", series_ja="a"),
+            _entry(1, title_en="One Piece", series_ja="b"),
+            _entry(3, title_en="One Piece", series_ja="c"),
+        ]
+        results = search_entries(entries, "One Piece")
+        self.assertEqual([r.rank for r in results], [1, 3, 5])
+
+
+def _asks(*values):
+    from unittest.mock import MagicMock
+    mocks = []
+    for v in values:
+        m = MagicMock()
+        m.ask.return_value = v
+        mocks.append(m)
+    return mocks
+
+
+class TestWizard(unittest.TestCase):
+    def test_top_n_flow_builds_expected_args(self):
+        from shoseki import wizard
+
+        with patch("shoseki.wizard.questionary.select") as mock_select, \
+             patch("shoseki.wizard.questionary.text") as mock_text, \
+             patch("shoseki.wizard.questionary.confirm") as mock_confirm:
+            mock_select.side_effect = _asks("weekly", "top", "table")
+            mock_text.side_effect = _asks("5")
+            mock_confirm.side_effect = _asks(False, False)
+            args = wizard.run()
+
+        self.assertEqual(args, ["--period", "weekly", "--top", "5"])
+
+    def test_search_flow_builds_expected_args(self):
+        from shoseki import wizard
+
+        with patch("shoseki.wizard.questionary.select") as mock_select, \
+             patch("shoseki.wizard.questionary.text") as mock_text, \
+             patch("shoseki.wizard.questionary.confirm") as mock_confirm:
+            mock_select.side_effect = _asks("yearly", "search", "table")
+            mock_text.side_effect = _asks("my hero")
+            mock_confirm.side_effect = _asks(False, False)
+            args = wizard.run()
+
+        # search shows every match rather than asking how many to show
+        self.assertEqual(args, ["--period", "yearly", "--search", "my hero", "--top", "500"])
+
+    def test_list_flow_returns_early_without_format_or_confirm_prompts(self):
+        from shoseki import wizard
+
+        with patch("shoseki.wizard.questionary.select") as mock_select, \
+             patch("shoseki.wizard.questionary.text") as mock_text, \
+             patch("shoseki.wizard.questionary.confirm") as mock_confirm:
+            mock_select.side_effect = _asks("monthly", "list")
+            mock_text.side_effect = _asks("15")
+            args = wizard.run()
+
+        self.assertEqual(args, ["--period", "monthly", "--list", "--count", "15"])
+        mock_confirm.assert_not_called()
+
+    def test_blank_count_falls_back_to_default(self):
+        from shoseki import wizard
+
+        with patch("shoseki.wizard.questionary.select") as mock_select, \
+             patch("shoseki.wizard.questionary.text") as mock_text, \
+             patch("shoseki.wizard.questionary.confirm") as mock_confirm:
+            mock_select.side_effect = _asks("daily", "top", "table")
+            mock_text.side_effect = _asks("")  # user just hits Enter
+            mock_confirm.side_effect = _asks(False, False)
+            args = wizard.run()
+
+        self.assertEqual(args, ["--period", "daily", "--top", "10"])
+
+    def test_cancel_at_first_prompt_returns_none(self):
+        from shoseki import wizard
+
+        with patch("shoseki.wizard.questionary.select") as mock_select:
+            mock_select.side_effect = _asks(None)
+            args = wizard.run()
+
+        self.assertIsNone(args)
+
+    def test_detailed_and_extrapolate_flags_added(self):
+        from shoseki import wizard
+
+        with patch("shoseki.wizard.questionary.select") as mock_select, \
+             patch("shoseki.wizard.questionary.text") as mock_text, \
+             patch("shoseki.wizard.questionary.confirm") as mock_confirm:
+            mock_select.side_effect = _asks("weekly", "top", "table")
+            mock_text.side_effect = _asks("10")
+            mock_confirm.side_effect = _asks(True, True)  # detailed=True, extrapolate=True
+            args = wizard.run()
+
+        self.assertEqual(args, ["--period", "weekly", "--top", "10", "--detailed", "--extrapolate"])
+
+    def test_daily_never_asks_to_extrapolate(self):
+        from shoseki import wizard
+
+        with patch("shoseki.wizard.questionary.select") as mock_select, \
+             patch("shoseki.wizard.questionary.text") as mock_text, \
+             patch("shoseki.wizard.questionary.confirm") as mock_confirm:
+            mock_select.side_effect = _asks("daily", "top", "table")
+            mock_text.side_effect = _asks("10")
+            mock_confirm.side_effect = _asks(False)  # detailed only - no extrapolate prompt
+            args = wizard.run()
+
+        self.assertEqual(args, ["--period", "daily", "--top", "10"])
+        self.assertEqual(mock_confirm.call_count, 1)
+
+    def test_wizard_never_offers_to_skip_english(self):
+        from shoseki import wizard
+
+        with patch("shoseki.wizard.questionary.select") as mock_select, \
+             patch("shoseki.wizard.questionary.text") as mock_text, \
+             patch("shoseki.wizard.questionary.confirm") as mock_confirm:
+            mock_select.side_effect = _asks("weekly", "top", "table")
+            mock_text.side_effect = _asks("10")
+            mock_confirm.side_effect = _asks(True, True)
+            wizard.run()
+
+        prompts = [call.args[0] for call in mock_confirm.call_args_list]
+        self.assertFalse(any("english" in p.lower() for p in prompts))
 
 
 class TestCLIArgs(unittest.TestCase):
