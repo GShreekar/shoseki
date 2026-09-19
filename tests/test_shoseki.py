@@ -121,6 +121,16 @@ class TestTitleVariants(unittest.TestCase):
         short_title = "Not Quite Love"
         self.assertEqual(resolver._clean_title(short_title), "Not Quite Love")
 
+    def test_clean_title_keeps_short_lead_in(self):
+        # a short lead-in before the colon (e.g. a one-word brand name) isn't
+        # a complete title on its own, so the long subtitle must be kept
+        resolver = TitleResolver()
+        title = (
+            'Drawing: The Greatest Mangaka Becomes a Skilled "Martial Artist" '
+            "in Another World"
+        )
+        self.assertEqual(resolver._clean_title(title), title)
+
     def test_translate_post_title(self):
         from shoseki.titles import translate_post_title
         resolver = TitleResolver()

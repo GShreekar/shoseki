@@ -50,6 +50,18 @@ DISAMBIG_RE = re.compile(
 )
 MONTHS = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
+# some sources (MangaDex in particular) mistakenly tag a romanized Japanese
+# title as "en" - counting common English function words tells a real
+# translation apart from a romaji string dressed up as one
+_EN_STOPWORD_RE = re.compile(
+    r"\b(the|a|an|of|in|is|are|with|my|to|for|that|this|and|but|his|her|its|on|at|as|i|you|we|it|not|from)\b",
+    re.IGNORECASE,
+)
+
+
+def _english_likeness(text: Optional[str]) -> int:
+    return len(_EN_STOPWORD_RE.findall(text)) if text else -1
+
 
 class TitleResolver:
     """Resolves Japanese manga series titles to official English titles by
@@ -417,9 +429,15 @@ class TitleResolver:
         title = unicodedata.normalize("NFKC", title).strip()
         title = DISAMBIG_RE.sub("", title).strip()
         # light novel-derived manga titles often carry an unwieldy subtitle
-        # after a colon; keep only the main title once it gets too long
+        # after a colon; trim it once the whole title gets too long, but only
+        # when what's left before the colon reads as a complete title on its
+        # own (e.g. "...S-Rank Adventurer: I, a Sage..." -> keep the clause).
+        # A short lead-in like "Drawing: The Greatest Mangaka..." is not a
+        # title by itself, so it must be kept whole even if it's long.
         if len(title) > 80 and ": " in title:
-            title = title.split(": ", 1)[0].strip()
+            head, _, _ = title.partition(": ")
+            if len(head) >= 20:
+                title = head.strip()
         return title
 
     def _resolve_external(self, series_ja: str) -> Optional[str]:
@@ -482,11 +500,19 @@ class TitleResolver:
                             score = 70
 
                         if score > best_score and score >= 70:
-                            title_res = None
+                            # collect every candidate "en" string - the primary
+                            # title.en field is sometimes just a romaji string
+                            # mistagged as English, while a real translation
+                            # sits in altTitles, so score them all rather than
+                            # trusting title.en blindly
+                            en_candidates = []
                             if title_obj.get("en"):
-                                title_res = title_obj["en"]
-                            elif any("en" in a and a["en"] for a in alt_titles):
-                                title_res = next(a["en"] for a in alt_titles if "en" in a and a["en"])
+                                en_candidates.append(title_obj["en"])
+                            en_candidates.extend(a["en"] for a in alt_titles if a.get("en"))
+
+                            title_res = None
+                            if en_candidates:
+                                title_res = max(en_candidates, key=_english_likeness)
                             elif title_obj.get("ja-ro"):
                                 title_res = title_obj["ja-ro"]
                             elif any("ja-ro" in a and a["ja-ro"] for a in alt_titles):
