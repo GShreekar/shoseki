@@ -31,7 +31,9 @@ Options:
 - `--list --count N` — list N recent post ids/titles for the period, to pick an `--entry-id`
 - `--format {table,json,csv}` — output format (default table)
 - `--output FILE` — write to a file instead of stdout
+- `--detailed`, `-d` — show detailed columns (Author, Publisher, Released) in table output
 - `--no-english` — skip English title lookups (faster)
+- `--extrapolate`, `-e` — extrapolate sales for ranks 1–29 using power-law / Zipf regression (optional, default off)
 
 ## How it works
 
@@ -40,20 +42,26 @@ Options:
   are told apart by title pattern. The tool reads the latest (or a chosen)
   post and parses its ranking table.
 - **English titles**: the source only publishes Japanese titles. For each
-  series, the tool strips the volume number and looks it up on Japanese
-  Wikipedia, then follows that article's interlanguage link to English
-  Wikipedia — the same title used by official English-language licensors
-  in most cases. Lookups are cached in `cache/title_cache.json` so repeat
-  runs are fast and don't hammer Wikipedia. If no English Wikipedia article
-  exists, the field is left blank rather than guessed.
+  series, the tool cleans volume numbers (including converting `上`/`下` to `Part 1`/`Part 2`),
+  edition notes (`<特装版>`, `小冊子付き`), and disambiguation suffixes (`(manga)`, `(novel)`).
+  It uses a multi-tier resolution pipeline:
+  1. Local persistent cache (`cache/title_cache.json`)
+  2. Curated known titles dictionary
+  3. Batch query to Japanese Wikipedia interlanguage links (`lllang=en`)
+  4. Fallback search via MangaDex API and AniList GraphQL API
+- **Title Translation**: blog post headers (e.g. `2026年9/7-9/13 漫画ランキング コミック売上BEST500【女の園の星5】`)
+  are automatically parsed and translated to natural English (e.g.
+  `Sep 7–13, 2026 Manga Ranking: Top 500 Comic Sales [Onna no Sono no Hoshi Vol. 5]`) at $0.00 cost
+  without third-party translation APIs.
 - **Sale estimates**: the source never publishes exact sales figures. Each
   weekly/monthly/half-yearly/yearly post instead ends with its own rough
   guide, e.g. `30位10350/50位7200/100位3950/200位1950/300位1400/400位1050/500位850`
   — i.e. "at rank 30, ~10,350 copies; at rank 50, ~7,200 copies", etc. The
-  tool linearly interpolates between these checkpoints to estimate sales
-  for any rank from 30 to 500. Ranks 1–29 have no published checkpoint, so
-  their estimate is left blank rather than fabricated. Daily posts publish
-  no guide at all, so daily rankings never show a sales estimate.
+  tool linearly interpolates between checkpoints for ranks 30 to 500.
+  For ranks 1–29 (which the source does not disclose), the tool can optionally fit an
+  anchored power-law / Zipf regression ($S(r) = S_0 \cdot r^{-\alpha}$)
+  when `--extrapolate` / `-e` is passed (marked with `~*`).
+  Daily posts publish no guide, so daily rankings never show sales estimates.
 
 ## Layout
 
@@ -61,16 +69,14 @@ Options:
 shoseki/
   scraper.py   # HTTP fetching + category/post listing
   parser.py    # HTML -> RankingPost/RankingEntry
-  sales.py     # checkpoint interpolation
-  titles.py    # Wikipedia-based English title resolver + cache
-  cli.py        # argparse CLI, output rendering
+  sales.py     # checkpoint interpolation + optional Zipf extrapolation
+  titles.py    # Multi-tier English title resolver + post title translator + cache
+  cli.py       # argparse CLI, output rendering
 ```
 
 ## Limitations
 
 - Author/publisher fields are split on the blog's plain-text formatting;
   a name that itself contains a space could split incorrectly (rare).
-- English titles depend on the series having a Japanese Wikipedia article
-  with an English interlanguage link; obscure titles may come back blank.
 - Sales figures are the source's own rough, interpolated estimates, not
   audited sales data.

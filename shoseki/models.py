@@ -12,8 +12,10 @@ class RankingEntry:
     publisher: str
     author: str
     release_date: str
+    edition: Optional[str] = None
     title_en: Optional[str] = None
     estimated_sales: Optional[int] = None
+    is_extrapolated: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -25,6 +27,7 @@ class RankingPost:
     period: str
     label: str
     url: str
+    label_en: Optional[str] = None
     entries: list[RankingEntry] = field(default_factory=list)
     # (rank, estimated_sales) checkpoints published in the post's own sales guide
     checkpoints: list[tuple[int, int]] = field(default_factory=list)
