@@ -1,111 +1,68 @@
 # shoseki
 
-CLI tool that fetches manga sales rankings from
-[shosekiranking.blog.fc2.com](http://shosekiranking.blog.fc2.com/), a blog
-that publishes daily/weekly/monthly/half-yearly/yearly Japanese manga sales
-charts (rank, ISBN, title, publisher, author, release date).
+Japan's manga sales rankings in your terminal, in English.
+
+![The daily top 10, drawn as a table](https://raw.githubusercontent.com/GShreekar/shoseki/main/assets/screenshot.svg)
 
 ## Install
 
 ```bash
-pip install -e .
-# or, without installing:
-pip install -r requirements.txt
+pipx install shoseki
 ```
 
-## Usage
+Then type `shoseki`. There is nothing to set up, no account and no key.
+(Python 3.10 or newer is needed. The install includes a Japanese dictionary: a 50 MB
+download that takes about 260 MB of disk space.)
 
-Run `shoseki` with no arguments for an interactive wizard - it walks you
-through period, action (browse / search / list), and output options with
-arrow-key menus, then runs the equivalent command:
+## Use
 
-```bash
-shoseki
-```
+`shoseki` opens a menu. Press Enter for the latest daily top 50, or use the arrow
+keys for weekly, monthly, half-yearly and yearly rankings, title search, older
+rankings, saving to a file, and settings.
 
-For scripting or exports, the flags work directly without the wizard:
+Rankings you've seen are kept on your computer, so they open instantly and work offline.
+
+### In scripts
 
 ```bash
 shoseki --period weekly --top 10
-shoseki --period yearly --top 20 --format json -o yearly.json
-shoseki --period monthly --list --count 12
-shoseki --period daily --entry-id 5827 --top 5
-shoseki --period yearly --search "my hero"        # fuzzy title search, see below
-python -m shoseki --period half-yearly --top 10   # also works without installing
+shoseki --period yearly --format csv -o yearly.csv
+shoseki --period weekly --search "my hero"
+shoseki --period monthly --list
 ```
 
-Options:
+`shoseki --help` lists every option.
 
-- `--period {daily,weekly,monthly,half-yearly,yearly}` (required)
-- `--top N` — number of entries to show (default 10); with `--search`, caps the number of results
-- `--entry-id ID` — fetch a specific post instead of the latest one for the period
-- `--list --count N` — list N recent post ids/titles for the period, to pick an `--entry-id`
-- `--search QUERY`, `-s` — fuzzy-search all 500 entries by title instead of taking the top N by rank
-- `--min-score N` — minimum fuzzy match score 0-100 for `--search` results (default 60)
-- `--format {table,json,csv}` — output format (default table)
-- `--output FILE` — write to a file instead of stdout
-- `--detailed`, `-d` — show detailed columns (Author, Publisher, Released) in table output
-- `--no-english` — skip English title lookups (faster)
-- `--extrapolate`, `-e` — extrapolate sales for ranks 1–29 using power-law / Zipf regression (optional, default off)
+## About the names
+
+- A title is shown under its English name if it has one. Otherwise it is the Japanese
+  title in English letters, such as *Kusuriya no Hitorigoto*. The two are never mixed.
+- Some English titles are fan translations, because no official one exists.
+- `shoseki` finds names by itself. When a book it hasn't seen appears, it looks the name up
+  once and remembers it. That can add a few seconds the first time, or a minute or two when
+  you search a whole ranking full of new books.
+- A title without an English name is checked again after a month, in case it has one by then.
+- A few titles in rankings before July 2023 were cut short by the blog and can't be
+  completed. They end in "…".
+
+Found a wrong name? Please [open an issue](https://github.com/GShreekar/shoseki/issues).
+
+## About the sales figures
+
+The blog doesn't publish exact sales. It gives a rough guide for a few ranks, and
+`shoseki` estimates the ranks between them. The top ranks have no figure unless you turn on
+rough guesses in the settings. Daily rankings have no sales guide at all.
+
+## Credits
+
+Rankings come from [shosekiranking.blog.fc2.com](http://shosekiranking.blog.fc2.com/).
+Names come from [Wikipedia](https://ja.wikipedia.org/), [MangaDex](https://mangadex.org/),
+[AniList](https://anilist.co/) and [openBD](https://openbd.jp/). This project isn't
+affiliated with any of them.
 
 ## How it works
 
-- **Rankings**: the blog groups its posts into 4 categories (daily, weekly,
-  monthly, year/half-year). Yearly and half-yearly share one category and
-  are told apart by title pattern. The tool reads the latest (or a chosen)
-  post and parses its ranking table.
-- **English titles**: the source only publishes Japanese titles. For each
-  series, the tool cleans volume numbers (including converting `上`/`下` to `Part 1`/`Part 2`),
-  edition notes (`<特装版>`, `小冊子付き`), and disambiguation suffixes (`(manga)`, `(novel)`).
-  It uses a multi-tier resolution pipeline:
-  1. Local persistent cache (`cache/title_cache.json`)
-  2. Curated known titles dictionary
-  3. Batch query to Japanese Wikipedia interlanguage links (`lllang=en`)
-  4. Fallback search via MangaDex API and AniList GraphQL API
-- **Title Translation**: blog post headers (e.g. `2026年9/7-9/13 漫画ランキング コミック売上BEST500【女の園の星5】`)
-  are automatically parsed and translated to natural English (e.g.
-  `Sep 7–13, 2026 Manga Ranking: Top 500 Comic Sales [Onna no Sono no Hoshi Vol. 5]`) at $0.00 cost
-  without third-party translation APIs.
-- **Search**: `--search` scores every one of a post's 500 entries against
-  the query with [RapidFuzz](https://github.com/rapidfuzz/RapidFuzz)
-  (`fuzz.WRatio`), matching on English title, cleaned series name, and raw
-  Japanese title - so `--search "my hero"` finds "My Hero Academia" even
-  though the query is only a fragment and in a different script than the
-  source data. Because a fuzzy search can match anything in the ranking,
-  not just the top N, it must resolve English titles for the whole post
-  first rather than only the entries that would otherwise be shown. To
-  keep that fast, the first pass only uses the cache, curated titles, and
-  the batched Wikipedia lookup - skipping the much slower per-title
-  MangaDex/AniList/translation fallback chain for the full scan and running
-  it only on the handful of entries actually returned as results. A cold
-  run over an unfetched post's 500 entries takes well under a minute; the
-  same post is cached afterwards, so repeat searches on it are near-instant.
-- **Sale estimates**: the source never publishes exact sales figures. Each
-  weekly/monthly/half-yearly/yearly post instead ends with its own rough
-  guide, e.g. `30位10350/50位7200/100位3950/200位1950/300位1400/400位1050/500位850`
-  — i.e. "at rank 30, ~10,350 copies; at rank 50, ~7,200 copies", etc. The
-  tool linearly interpolates between checkpoints for ranks 30 to 500.
-  For ranks 1–29 (which the source does not disclose), the tool can optionally fit an
-  anchored power-law / Zipf regression ($S(r) = S_0 \cdot r^{-\alpha}$)
-  when `--extrapolate` / `-e` is passed (marked with `~*`).
-  Daily posts publish no guide, so daily rankings never show sales estimates.
+Everything happens on your computer: `shoseki` reads the blog, looks up new names and keeps
+them in `~/.cache/shoseki`. There is no server and no list that somebody has to update.
 
-## Layout
-
-```
-shoseki/
-  scraper.py   # HTTP fetching + category/post listing
-  parser.py    # HTML -> RankingPost/RankingEntry
-  sales.py     # checkpoint interpolation + optional Zipf extrapolation
-  titles.py    # Multi-tier English title resolver + post title translator + cache
-  search.py    # fuzzy title search over a post's entries
-  wizard.py    # interactive prompt flow, builds the same args the flags would
-  cli.py       # argparse CLI, output rendering
-```
-
-## Limitations
-
-- Author/publisher fields are split on the blog's plain-text formatting;
-  a name that itself contains a space could split incorrectly (rare).
-- Sales figures are the source's own rough, interpolated estimates, not
-  audited sales data.
+To work on the code: `pip install -e .`, then `python -m unittest discover -b -s tests`.
