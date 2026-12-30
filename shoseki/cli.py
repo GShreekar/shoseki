@@ -1,274 +1,129 @@
+"""The `shoseki` command."""
+
 import argparse
-import csv
-import io
-import json
 import sys
+from importlib.metadata import version
 
-import requests
+from rich.console import Console
 
-from . import parser as post_parser
-from . import scraper, titles, wizard
-from .models import RankingEntry, RankingPost
-from .sales import SalesEstimator
-from .search import search_entries
+from . import output
+from .catalog import Catalog, RankingUnavailable
+from .menu import Menu
+from .models import RankedBook, Ranking
+from .sales import add_sales_estimates
+from .search import search_books
 
-PERIODS = ["daily", "weekly", "monthly", "half-yearly", "yearly"]
-CSV_FIELDS = [
-    "rank", "title_en", "title_ja", "volume", "edition", "author",
-    "publisher", "release_date", "isbn", "estimated_sales", "is_extrapolated",
-    "match_score",
-]
+PERIODS = list(output.PERIOD_NAMES)
+DEFAULT_ROWS = 50
+EXAMPLES = """\
+Run plain `shoseki` for a menu. The options below are for scripts.
 
-
-def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="shoseki",
-        description="Fetch manga sales rankings from shosekiranking.blog.fc2.com",
-        epilog=(
-            "examples:\n"
-            "  shoseki --period weekly --top 10\n"
-            "  shoseki --period yearly --top 20 --format json -o yearly.json\n"
-            "  shoseki --period monthly --list --count 12\n"
-            "  shoseki --period daily --entry-id 5827 --top 5\n"
-            "  shoseki --period weekly --search \"my hero\"\n"
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    parser.add_argument("--period", "-p", choices=PERIODS, required=True, help="ranking period")
-    parser.add_argument("--top", "-n", type=int, default=10, help="number of entries to show (default 10)")
-    parser.add_argument("--entry-id", type=int, help="fetch a specific post by its blog entry id, instead of the latest")
-    parser.add_argument("--list", action="store_true", help="list recent posts for the period instead of showing a ranking")
-    parser.add_argument("--count", type=int, default=10, help="how many posts to list with --list (default 10)")
-    parser.add_argument("--search", "-s", help="fuzzy-search all 500 entries by title (English or Japanese) instead of taking the top N by rank; --top then caps the number of results shown")
-    parser.add_argument("--min-score", type=int, default=60, help="minimum fuzzy match score 0-100 to include in --search results (default 60)")
-    parser.add_argument("--no-english", action="store_true", help="skip English title lookups (faster)")
-    parser.add_argument("--extrapolate", "-e", action="store_true", help="extrapolate sales for ranks above first checkpoint (e.g. ranks 1–29)")
-    parser.add_argument("--detailed", "-d", action="store_true", help="show detailed columns (Author, Publisher, Released) in table output")
-    parser.add_argument("--format", "-f", choices=["table", "json", "csv"], default="table")
-    parser.add_argument("--output", "-o", help="write output to a file instead of stdout")
-    return parser
+examples:
+  shoseki --period weekly --top 10
+  shoseki --period yearly --format csv -o yearly.csv
+  shoseki --period weekly --search "my hero"
+  shoseki --period monthly --list
+"""
 
 
 def main(argv: list[str] | None = None) -> None:
-    raw_argv = sys.argv[1:] if argv is None else argv
-    if not raw_argv:
-        # bare `shoseki` with no flags at all - walk the user through an
-        # interactive wizard instead of failing on the required --period
-        wizard_argv = wizard.run()
-        if wizard_argv is None:
-            print("Cancelled.")
-            return
-        raw_argv = wizard_argv
-
-    args = build_arg_parser().parse_args(raw_argv)
-    if args.list:
-        _cmd_list(args)
-    else:
-        _cmd_rank(args)
-
-
-def _cmd_list(args: argparse.Namespace) -> None:
-    posts = scraper.list_posts(args.period, limit=args.count)
-    if not posts:
-        print(f"No posts found for period '{args.period}'", file=sys.stderr)
-        sys.exit(1)
-    for entry_id, title in posts:
-        print(f"{entry_id}\t{title}")
-
-
-def _cmd_rank(args: argparse.Namespace) -> None:
-    entry_id = args.entry_id or _latest_entry_id(args.period)
+    """Show the menu, or run the command given by the options."""
+    arguments = sys.argv[1:] if argv is None else argv
+    catalog = Catalog()
     try:
-        html, url = scraper.fetch_entry_html(entry_id)
-        post = post_parser.parse_entry(html, entry_id, url, args.period)
-    except requests.RequestException as exc:
-        print(f"Could not fetch entry {entry_id}: {exc}", file=sys.stderr)
-        sys.exit(1)
-    except ValueError as exc:
-        print(f"Could not parse entry {entry_id}: {exc}", file=sys.stderr)
-        sys.exit(1)
-
-    estimator = SalesEstimator(post.checkpoints)
-    resolver = None if args.no_english else titles.TitleResolver()
-
-    if args.search:
-        entries = _search_rank(args, post, estimator, resolver)
-    else:
-        entries = post.entries[: args.top]
-        for entry in entries:
-            entry.estimated_sales, entry.is_extrapolated = estimator.estimate_with_meta(
-                entry.rank, extrapolate=args.extrapolate
-            )
-        if resolver:
-            resolver.resolve_entries(entries)
-
-    if resolver:
-        resolver.save()
-
-    post.label_en = titles.translate_post_title(post.label, resolver)
-
-    _render(args, post, entries)
+        if not arguments and sys.stdin.isatty() and sys.stdout.isatty():
+            Menu(catalog, Console()).run()
+            return
+        _run_command(build_arg_parser().parse_args(arguments), catalog)
+    except RankingUnavailable as error:
+        sys.exit(str(error))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        # the reader, such as `head`, has seen enough
+        sys.stderr.close()
 
 
-def _search_rank(
-    args: argparse.Namespace, post: RankingPost, estimator: SalesEstimator, resolver: titles.TitleResolver | None
-) -> list[RankingEntry]:
-    # a search can match anything in the ranking, so every entry needs its
-    # sales estimate and (unless skipped) its English title before scoring
-    for entry in post.entries:
-        entry.estimated_sales, entry.is_extrapolated = estimator.estimate_with_meta(
-            entry.rank, extrapolate=args.extrapolate
-        )
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Describe every command-line option."""
+    parser = argparse.ArgumentParser(
+        prog="shoseki", description="Japanese manga sales rankings, in English.",
+        epilog=EXAMPLES, formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--period", "-p", choices=PERIODS, default="daily", help="kind of ranking (default: daily)")
+    parser.add_argument("--top", "-n", type=_positive_int, help=f"number of books to show (default: {DEFAULT_ROWS})")
+    parser.add_argument("--search", "-s", metavar="TITLE", help="show only books with a similar title")
+    parser.add_argument("--min-score", type=int, default=70, help="how close a search match must be, 0-100 (default: 70)")
+    parser.add_argument("--list", action="store_true", help="list the available rankings and their ids")
+    parser.add_argument("--count", type=_positive_int, default=10, help="how many rankings to list (default: 10)")
+    parser.add_argument("--entry-id", type=int, metavar="ID", help="show an older ranking, by its id from --list")
+    parser.add_argument("--detailed", "-d", action="store_true", help="add author, publisher and release date")
+    parser.add_argument("--extrapolate", "-e", action="store_true", help="guess sales for the top ranks too")
+    parser.add_argument("--format", "-f", choices=["table", "json", "csv"], default="table")
+    parser.add_argument("--output", "-o", metavar="FILE", help="write to a file instead of the screen")
+    parser.add_argument("--version", action="version", version=f"shoseki {version('shoseki')}")
+    return parser
 
-    if resolver:
-        # a full 500-entry resolve with the slow per-title fallback chain
-        # (MangaDex/AniList/translation) can take minutes, so the initial
-        # scan only uses the fast tier (cache + known titles + a batched
-        # Wikipedia lookup) - entries without a Wikipedia article are left
-        # without an English title and can only be found by a Japanese query
-        print(f"Resolving English titles for all {len(post.entries)} entries to search...", file=sys.stderr)
-        resolver.resolve_entries(post.entries, slow_fallback=False)
 
-    matches = search_entries(post.entries, args.search, min_score=args.min_score)
+def _positive_int(text: str) -> int:
+    number = int(text)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return number
+
+
+def _run_command(args: argparse.Namespace, catalog: Catalog) -> None:
+    if args.list:
+        recent = catalog.summaries(args.period)
+        summaries = recent if len(recent) >= args.count else catalog.summaries(args.period, has_older=True)
+        for summary in summaries[: args.count]:
+            print(f"{summary.entry_id}\t{summary.dates}")
+        return
+    # progress goes to stderr, so that it never ends up in a saved or piped ranking
+    with Console(stderr=True).status("Loading...") as status:
+        catalog.namer.notify = status.update
+        ranking = _load(args, catalog)
+    books = _choose_books(args, ranking)
+    add_sales_estimates(books, ranking.checkpoints, args.extrapolate)
+    _write(args, ranking, books)
+
+
+def _load(args: argparse.Namespace, catalog: Catalog) -> Ranking:
+    # a search has to know the name of every book, not just the first rows
+    rows = None if args.search else args.top or DEFAULT_ROWS
+    if args.entry_id:
+        return catalog.load(catalog.find(args.entry_id), rows)
+    return catalog.load_latest(args.period, rows)
+
+
+def _choose_books(args: argparse.Namespace, ranking: Ranking) -> list[RankedBook]:
+    if not args.search:
+        return ranking.books
+    matches = search_books(ranking.books, args.search, args.min_score)
     if not matches:
-        print(f"No matches for '{args.search}' (try --min-score lower than {args.min_score})", file=sys.stderr)
-        sys.exit(1)
-    results = matches[: args.top]
-
-    if resolver:
-        # polish only the handful of results actually shown with the full,
-        # slower resolution chain in case the fast pass missed their title
-        still_unresolved = [e for e in results if not e.title_en]
-        if still_unresolved:
-            resolver.resolve_entries(still_unresolved, slow_fallback=True)
-
-    return results
+        raise RankingUnavailable(f'Nothing like "{args.search}" is in this ranking.')
+    return matches[: args.top]
 
 
-def _latest_entry_id(period: str) -> int:
-    posts = scraper.list_posts(period, limit=1)
-    if not posts:
-        print(f"No posts found for period '{period}'", file=sys.stderr)
-        sys.exit(1)
-    return posts[0][0]
-
-
-def _render(args: argparse.Namespace, post: RankingPost, entries: list[RankingEntry]) -> None:
+def _write(args: argparse.Namespace, ranking: Ranking, books: list[RankedBook]) -> None:
+    if args.format == "table" and not args.output:
+        output.print_table(Console(), ranking, books, args.detailed)
+        return
     if args.format == "json":
-        _render_json(args, post, entries)
+        text = output.to_json(ranking, books)
     elif args.format == "csv":
-        _render_csv(args, entries)
+        text = output.to_csv(books)
     else:
-        _render_table(post, entries, detailed=args.detailed, show_score=bool(args.search))
-
-
-def _render_json(args: argparse.Namespace, post: RankingPost, entries: list[RankingEntry]) -> None:
-    data = {
-        "period": post.period,
-        "label": post.label,
-        "label_en": post.label_en or post.label,
-        "url": post.url,
-        "entries": [e.to_dict() for e in entries],
-    }
-    _write_output(args, json.dumps(data, ensure_ascii=False, indent=2))
-
-
-def _render_csv(args: argparse.Namespace, entries: list[RankingEntry]) -> None:
-    buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=CSV_FIELDS)
-    writer.writeheader()
-    for entry in entries:
-        row = entry.to_dict()
-        writer.writerow({field: row.get(field) for field in CSV_FIELDS})
-    _write_output(args, buf.getvalue())
-
-
-def _render_table(
-    post: RankingPost, entries: list[RankingEntry], detailed: bool = False, show_score: bool = False
-) -> None:
-    from rich.console import Console
-    from rich.table import Table
-
-    console = Console()
-    title_text = post.label_en or post.label
-    console.print(f"[bold]{title_text}[/bold]")
-    console.print(post.url, style="dim")
-
-    # the source never publishes a sales guide for daily posts, so every
-    # estimate would just be a dash - drop the column entirely instead
-    show_sales = bool(post.checkpoints)
-
-    table = Table(show_lines=False)
-    table.add_column("#", justify="right", no_wrap=True)
-    table.add_column("Title", style="cyan")
-    table.add_column("Vol", justify="right", no_wrap=True)
-
-    if detailed:
-        table.add_column("Author")
-        table.add_column("Publisher")
-        table.add_column("Released", justify="center", no_wrap=True)
-
-    if show_sales:
-        table.add_column("Est. sales", justify="right", no_wrap=True)
-    if show_score:
-        table.add_column("Match", justify="right", no_wrap=True)
-
-    for e in entries:
-        # fall back to the Japanese title if no English title was found,
-        # since there's no separate Japanese column to show it in otherwise
-        title_display = e.title_en or e.series_ja
-        if e.edition:
-            title_display = f"{title_display} [{e.edition}]"
-
-        if detailed:
-            row_data = (
-                str(e.rank),
-                title_display,
-                e.volume or "—",
-                e.author,
-                e.publisher,
-                e.release_date,
-            )
-        else:
-            row_data = (
-                str(e.rank),
-                title_display,
-                e.volume or "—",
-            )
-
-        if show_sales:
-            if e.estimated_sales is not None:
-                sales_str = f"~{e.estimated_sales:,}*" if e.is_extrapolated else f"{e.estimated_sales:,}"
-            else:
-                sales_str = "—"
-            row_data += (sales_str,)
-
-        if show_score:
-            row_data += (f"{e.match_score}%" if e.match_score is not None else "—",)
-
-        table.add_row(*row_data)
-
-    console.print(table)
-
-    if post.checkpoints:
-        min_cp_rank = post.checkpoints[0][0]
-        has_extrapolated = any(e.is_extrapolated for e in entries)
-        notes = [
-            f"Est. sales for ranks {min_cp_rank}+ are interpolated from published checkpoints."
-        ]
-        if has_extrapolated:
-            notes.append(
-                f"* Ranks 1–{min_cp_rank - 1} (~*) are power-law (Zipf) extrapolated from checkpoints."
-            )
-        console.print(" ".join(notes), style="dim")
-
-
-def _write_output(args: argparse.Namespace, text: str) -> None:
-    if args.output:
-        with open(args.output, "w", encoding="utf-8") as f:
-            f.write(text)
-    else:
-        print(text)
+        text = output.to_text_table(ranking, books, args.detailed)
+    if not args.output:
+        sys.stdout.write(text)
+        return
+    try:
+        # newline="" keeps the CSV line endings intact
+        with open(args.output, "w", encoding="utf-8", newline="") as file:
+            file.write(text)
+    except OSError as error:
+        sys.exit(f"Couldn't write {args.output}: {error.strerror}.")
 
 
 if __name__ == "__main__":
