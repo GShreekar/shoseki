@@ -1,5 +1,6 @@
 import math
-from typing import Optional
+
+from .models import RankedBook
 
 
 class SalesEstimator:
@@ -14,7 +15,7 @@ class SalesEstimator:
 
     def __init__(self, checkpoints: list[tuple[int, int]]):
         self.checkpoints = sorted(checkpoints)
-        self._slope: Optional[float] = None
+        self._slope: float | None = None
         if len(self.checkpoints) >= 2:
             xs = [math.log(r) for r, s in self.checkpoints if r > 0 and s > 0]
             ys = [math.log(s) for r, s in self.checkpoints if r > 0 and s > 0]
@@ -27,11 +28,11 @@ class SalesEstimator:
                     if slope < 0:
                         self._slope = slope
 
-    def estimate(self, rank: int, extrapolate: bool = True) -> Optional[int]:
+    def estimate(self, rank: int, extrapolate: bool = True) -> int | None:
         val, _ = self.estimate_with_meta(rank, extrapolate=extrapolate)
         return val
 
-    def estimate_with_meta(self, rank: int, extrapolate: bool = True) -> tuple[Optional[int], bool]:
+    def estimate_with_meta(self, rank: int, extrapolate: bool = True) -> tuple[int | None, bool]:
         """Returns (estimated_sales, is_extrapolated)."""
         if not self.checkpoints or rank <= 0:
             return None, False
@@ -60,3 +61,10 @@ class SalesEstimator:
             return round(est), True
 
         return None, False
+
+
+def add_sales_estimates(books: list[RankedBook], checkpoints: list[tuple[int, int]], extrapolate: bool) -> None:
+    """Fill in each book's estimated sales."""
+    estimator = SalesEstimator(checkpoints)
+    for book in books:
+        book.estimated_sales, book.is_extrapolated = estimator.estimate_with_meta(book.rank, extrapolate)

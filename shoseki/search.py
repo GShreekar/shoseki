@@ -1,29 +1,18 @@
+"""Finds books in a ranking by title."""
+
 from rapidfuzz import fuzz, utils
 
-from .models import RankingEntry
+from .models import RankedBook
 
 
-def search_entries(
-    entries: list[RankingEntry], query: str, min_score: int = 60
-) -> list[RankingEntry]:
-    """Fuzzy-searches ranking entries by title, scored 0-100.
-
-    Matches against the English title (when resolved), the cleaned series
-    name, and the raw Japanese title, taking the best score of the three -
-    so an English query like "my hero" matches "My Hero Academia" and a
-    Japanese query matches the original title directly. Results are sorted
-    by score (best first), then by rank for ties.
-    """
-    scored: list[tuple[RankingEntry, int]] = []
-    for entry in entries:
-        candidates = [entry.title_en, entry.series_ja, entry.title_ja]
-        score = max(
-            (round(fuzz.WRatio(query, c, processor=utils.default_process)) for c in candidates if c),
-            default=0,
+def search_books(books: list[RankedBook], query: str, min_score: int = 70) -> list[RankedBook]:
+    """Find books whose English or Japanese title resembles the query, best match first."""
+    matches = []
+    for book in books:
+        book.match_score = max(
+            round(fuzz.WRatio(query, title, processor=utils.default_process))
+            for title in (book.title, book.series_ja)
         )
-        if score >= min_score:
-            entry.match_score = score
-            scored.append((entry, score))
-
-    scored.sort(key=lambda pair: (-pair[1], pair[0].rank))
-    return [entry for entry, _ in scored]
+        if book.match_score >= min_score:
+            matches.append(book)
+    return sorted(matches, key=lambda book: (-book.match_score, book.rank))
