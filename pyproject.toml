@@ -1,22 +1,50 @@
 [project]
 name = "shoseki"
-version = "0.1.0"
-description = "CLI for fetching manga sales rankings from shosekiranking.blog.fc2.com"
+version = "1.0.0"
+description = "Japanese manga sales rankings in your terminal, in English"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "GShreekar" }]
+keywords = ["manga", "ranking", "sales", "japan", "cli"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Programming Language :: Python :: 3",
+    "Topic :: Games/Entertainment",
+]
 requires-python = ">=3.10"
 dependencies = [
     "requests>=2.28",
     "rich>=13.0",
     "rapidfuzz>=3.0",
-    "questionary>=2.0",
+    "questionary>=2.1",
+    # these read Japanese; pinned because a different version may spell names differently
+    "cutlet==0.5.2",
+    "pykakasi==2.3.0",
+    "unidic-lite==1.0.8",
 ]
+
+[project.urls]
+Homepage = "https://github.com/GShreekar/shoseki"
+Issues = "https://github.com/GShreekar/shoseki/issues"
 
 [project.scripts]
 shoseki = "shoseki.cli:main"
 
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["shoseki"]
-exclude = ["cache"]
+include = ["shoseki*"]
+
+[tool.setuptools.package-data]
+"shoseki.names" = ["*.json"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I", "UP"]
+ignore = ["B905", "E501"]
